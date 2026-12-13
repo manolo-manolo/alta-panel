@@ -27,18 +27,21 @@ export default async function OpexPage() {
       <Card>
         <CardHeader
           titulo="Archivo de gastos"
-          descripcion="CSV o texto separado por tabuladores, exportado desde el Excel"
+          descripcion="El Excel de gastos de Holded tal cual (.xlsx), o un CSV"
         />
         <ul className="mb-5 list-disc space-y-1.5 pl-5 text-sm leading-relaxed text-muted">
           <li>
-            El formato se detecta solo: el Excel histórico por bloques o el formato mensual
-            (Unidad, Categoría y un mes por columna).
+            Excel de Holded: se lee la hoja del mayor (Fecha, Importe, Tags y Concepto). Sustituye
+            cualquier carga anterior de los meses que contiene.
+          </li>
+          <li>
+            CSV: el Excel histórico por bloques o el formato mensual (Unidad, Categoría y un mes por
+            columna). Cada formato reemplaza solo su propia carga anterior.
           </li>
           <li>
             Se mapean las categorías, se excluyen comisiones de canal y capex, y se regeneran las
-            estimaciones de los meses sin datos.
+            estimaciones de los meses sin datos. Las correcciones aplicadas se listan al cargar.
           </li>
-          <li>Cada formato reemplaza solo su propia carga anterior.</li>
         </ul>
         <OpexUpload />
       </Card>

@@ -3,9 +3,10 @@ import type { PoolClient } from "pg";
 import { query, withTransaction } from "@/lib/db";
 import { parseCsv } from "@/lib/sheets";
 import { mapCategoria, normalizarNombre } from "@/lib/expense-map";
+import { fechaExcel, leerXlsx, type Hoja } from "@/lib/xlsx";
 
 // Origenes que contienen costes REALES (no estimados).
-const REAL_ORIGENES = ["opex-excel", "opex-v2"];
+const REAL_ORIGENES = ["opex-excel", "opex-v2", "holded"];
 
 /** Forma compacta para casar nombres de unidad: minusculas, sin acentos ni simbolos. */
 function compactar(s: string): string {
@@ -38,7 +39,8 @@ interface Fila { unidad: string; mes: string; categoria: string; concepto: strin
 
 export interface ResumenOpex {
   ok: boolean;
-  formato: "pivot" | "mensual";
+  formato: "pivot" | "mensual" | "holded";
+  correcciones?: string[];
   grandParsed: number;
   operativo: number;
   excluidoComisiones: number;
@@ -255,6 +257,208 @@ export function parseOpexV2(
   };
 }
 
+// --- Formato Holded: el libro de gastos exportado de Holded (.xlsx) ---
+// Una fila por apunte: Fecha | Importe | Tags (unidad) | Concepto, ademas de
+// la descripcion y la cuenta, que sirven para las correcciones.
+
+function claveCabecera(c: unknown): string {
+  return normalizarNombre(String(c ?? "")).replace(/[^a-z]/g, "");
+}
+
+/** Hoja del libro con la cabecera del mayor de Holded, o null. */
+export function hojaHolded(hojas: Hoja[]): { hoja: Hoja; fila: number; col: Record<string, number> } | null {
+  for (const hoja of hojas) {
+    for (let f = 0; f < Math.min(15, hoja.filas.length); f++) {
+      const cab = (hoja.filas[f] ?? []).map(claveCabecera);
+      const col = {
+        fecha: cab.indexOf("fecha"),
+        importe: cab.indexOf("importe"),
+        tags: cab.indexOf("tags"),
+        concepto: cab.indexOf("concepto"),
+        descripcion: cab.indexOf("descripcion"),
+        cuenta: cab.indexOf("nombredelacuenta"),
+      };
+      if (col.fecha >= 0 && col.importe >= 0 && col.tags >= 0 && col.concepto >= 0) {
+        return { hoja, fila: f, col };
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Correcciones de datos conocidas, aplicadas y listadas en el resumen de la
+ * carga (nunca en silencio):
+ *  - El alquiler de "Ibarra, 5" es el contrato de Ibarra. Desde agosto de 2026
+ *    aparece etiquetado como Ibarra 2, con el mismo importe, mientras Ibarra
+ *    sigue operando: se devuelve a Ibarra. Ibarra 2 es un revenue share cuyo
+ *    pago al propietario ya calcula la app; cargarlo ahi lo duplicaria.
+ *  - Un cobro de limpieza a huespedes registrado como limpieza negativa es un
+ *    ingreso que ya llega de Guesty: se excluye para no contarlo dos veces.
+ */
+function corregir(f: {
+  unidad: string;
+  concepto: string;
+  descripcion: string;
+  cuenta: string;
+  importe: number;
+}): { unidad: string; excluir?: string } {
+  const cuenta = normalizarNombre(f.cuenta);
+  if (compactar(f.unidad) === "ibarra2" && cuenta.includes("alquiler piso ibarra")) {
+    return { unidad: "ibarra" };
+  }
+  if (
+    f.importe < 0 &&
+    normalizarNombre(f.concepto).includes("limpieza") &&
+    normalizarNombre(f.descripcion).includes("cobro")
+  ) {
+    return { unidad: f.unidad, excluir: "ingreso de limpieza" };
+  }
+  return { unidad: f.unidad };
+}
+
+/** Resuelve un nombre de unidad: forma compacta exacta o, si es unica, por prefijo. */
+function resolverUnidad(raw: string, resolver: Map<string, string>): string | undefined {
+  const k = compactar(raw);
+  if (!k) return undefined;
+  const exacta = resolver.get(k);
+  if (exacta) return exacta;
+  const candidatos = new Set<string>();
+  for (const [clave, nick] of resolver) if (clave.startsWith(k)) candidatos.add(nick);
+  return candidatos.size === 1 ? [...candidatos][0] : undefined;
+}
+
+function etiquetaMes(mes: string): string {
+  const n = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
+  return `${n[Number(mes.slice(5, 7)) - 1]} ${mes.slice(0, 4)}`;
+}
+
+export function parseHolded(
+  hojas: Hoja[],
+  resolver: Map<string, string>,
+): ParseResult & { correcciones: string[] } {
+  const h = hojaHolded(hojas);
+  if (!h) throw new Error("No se encontró el mayor de Holded (columnas Fecha, Importe, Tags y Concepto)");
+  const { hoja, fila, col } = h;
+
+  const acc = new Map<string, Fila>();
+  const excl = { comision: 0, capex: 0, noOperativa: 0 };
+  const unidadesNoReconocidas = new Set<string>();
+  const categoriasNoMapeadas = new Set<string>();
+  const meses = new Set<string>();
+  const retag = new Map<string, number>(); // mes -> importe
+  const ingresos: string[] = [];
+  let grandParsed = 0;
+
+  for (let i = fila + 1; i < hoja.filas.length; i++) {
+    const r = hoja.filas[i] ?? [];
+    const fv = r[col.fecha];
+    const fecha =
+      typeof fv === "number" ? fechaExcel(fv) : typeof fv === "string" && /^\d{4}-\d{2}/.test(fv) ? fv.slice(0, 10) : null;
+    const importe = typeof r[col.importe] === "number" ? (r[col.importe] as number) : Number(r[col.importe] ?? NaN);
+    const tag = String(r[col.tags] ?? "").trim();
+    const concepto = String(r[col.concepto] ?? "").trim();
+    if (!fecha || !Number.isFinite(importe) || importe === 0 || !concepto) continue;
+    const mes = fecha.slice(0, 7);
+    meses.add(mes);
+    grandParsed += importe;
+
+    const desc = col.descripcion >= 0 ? String(r[col.descripcion] ?? "") : "";
+    const cuenta = col.cuenta >= 0 ? String(r[col.cuenta] ?? "") : "";
+    const c = corregir({ unidad: tag, concepto, descripcion: desc, cuenta, importe });
+    if (c.excluir) {
+      excl.noOperativa += importe;
+      ingresos.push(`${tag} ${etiquetaMes(mes)}: ${Math.round(importe)} € (${c.excluir})`);
+      continue;
+    }
+    if (c.unidad !== tag) retag.set(mes, (retag.get(mes) ?? 0) + importe);
+
+    const m = mapCategoria(concepto);
+    if (m.excluir === "comision") { excl.comision += importe; continue; }
+    if (m.excluir === "capex") { excl.capex += importe; continue; }
+    const nick = resolverUnidad(c.unidad, resolver);
+    if (!nick) { unidadesNoReconocidas.add(tag || "(sin etiqueta)"); excl.noOperativa += importe; continue; }
+    if (!m.categoria) { categoriasNoMapeadas.add(concepto); continue; }
+    const k = `${nick}|${mes}|${m.categoria}|${concepto}`;
+    const prev = acc.get(k);
+    if (prev) prev.importe += importe;
+    else acc.set(k, { unidad: nick, mes, categoria: m.categoria, concepto, importe });
+  }
+
+  const correcciones: string[] = [];
+  if (retag.size) {
+    const total = [...retag.values()].reduce((a, b) => a + b, 0);
+    correcciones.push(
+      `Alquiler de Ibarra, 5 etiquetado como Ibarra 2 (${[...retag.keys()].sort().map(etiquetaMes).join(", ")}; ${Math.round(total)} €) cargado en Ibarra: Ibarra sigue operando y el pago al propietario de Ibarra 2 ya lo calcula la app.`,
+    );
+  }
+  for (const t of ingresos) correcciones.push(`Excluido, ya viene de Guesty: ${t}.`);
+
+  return {
+    filas: [...acc.values()].filter((f) => Math.abs(f.importe) >= 0.005),
+    general: {},
+    excl,
+    unidadesNoReconocidas,
+    categoriasNoMapeadas,
+    grandParsed,
+    meses: [...meses].sort(),
+    correcciones,
+  };
+}
+
+/** Resolver de unidades desde la BD: forma compacta (nickname o nombre) -> nickname. */
+async function resolverDesdeBD(): Promise<Map<string, string>> {
+  const listings = await query<{ nickname: string | null; display_name: string | null }>(
+    `SELECT l.nickname, s.display_name
+     FROM listings l LEFT JOIN unit_settings s ON s.listing_id = l.id`,
+  );
+  const resolver = new Map<string, string>();
+  for (const l of listings) {
+    if (!l.nickname) continue;
+    resolver.set(compactar(l.nickname), l.nickname);
+    if (l.display_name) resolver.set(compactar(l.display_name), l.nickname);
+  }
+  return resolver;
+}
+
+/**
+ * Carga el libro de gastos de Holded (.xlsx). Es la fuente mas completa: para
+ * los meses que contiene sustituye cualquier carga anterior (Excel historico o
+ * formato mensual), asi nada se cuenta dos veces; los demas meses se conservan.
+ */
+export async function importarHolded(buf: Buffer, mesActual = MES_ACTUAL_FALLBACK): Promise<ResumenOpex> {
+  const p = parseHolded(leerXlsx(buf), await resolverDesdeBD());
+  let filasEstimadas = 0;
+  let ibarra2Filas = 0;
+  await withTransaction(async (client) => {
+    await client.query(
+      `DELETE FROM cost_rows
+       WHERE origen IN ('holded', 'estimado', 'ibarra2')
+          OR (origen IN ('opex-excel', 'opex-v2') AND mes = ANY($1))`,
+      [p.meses],
+    );
+    await insertar(client, p.filas.map((r) => ({ ...r, estimado: false, origen: "holded" })));
+    filasEstimadas = await estimar(client, mesActual);
+    ibarra2Filas = await ibarra2(client);
+  });
+  return {
+    ok: true,
+    formato: "holded",
+    correcciones: p.correcciones,
+    grandParsed: Math.round(p.grandParsed),
+    operativo: Math.round(p.filas.reduce((a, r) => a + r.importe, 0)),
+    excluidoComisiones: Math.round(p.excl.comision),
+    excluidoCapex: Math.round(p.excl.capex),
+    excluidoNoOperativa: Math.round(p.excl.noOperativa),
+    unidadesNoReconocidas: [...p.unidadesNoReconocidas],
+    categoriasNoMapeadas: [...p.categoriasNoMapeadas],
+    filasCargadas: p.filas.length,
+    filasEstimadas,
+    ibarra2Filas,
+    mesesDetectados: p.meses,
+  };
+}
+
 async function insertar(client: PoolClient, filas: { mes: string; unidad: string; categoria: string; concepto: string; importe: number; estimado: boolean; origen: string }[]) {
   const chunk = 500;
   for (let i = 0; i < filas.length; i += chunk) {
@@ -465,18 +669,7 @@ export async function importarOpex(csvText: string, mesActual = MES_ACTUAL_FALLB
   let origen: string;
 
   if (esV2) {
-    // Resolver de unidades desde la BD: forma compacta -> nickname canonico.
-    const listings = await query<{ nickname: string | null; display_name: string | null }>(
-      `SELECT l.nickname, s.display_name
-       FROM listings l LEFT JOIN unit_settings s ON s.listing_id = l.id`,
-    );
-    const resolver = new Map<string, string>();
-    for (const l of listings) {
-      if (!l.nickname) continue;
-      resolver.set(compactar(l.nickname), l.nickname);
-      if (l.display_name) resolver.set(compactar(l.display_name), l.nickname);
-    }
-    p = parseOpexV2(csvText, resolver);
+    p = parseOpexV2(csvText, await resolverDesdeBD());
     origen = "opex-v2";
   } else {
     p = parseOpex(csvText);
