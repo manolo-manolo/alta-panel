@@ -18,6 +18,12 @@ interface Resumen {
   mesesDetectados: string[];
   formato?: string;
   correcciones?: string[];
+  capex?: number;
+  margenes?: { unidad: string; brutos: number; noiAntes: number; noiDespues: number }[];
+}
+
+function pct(n: number, d: number): string {
+  return d > 0 ? `${((n / d) * 100).toFixed(1).replace(".", ",")}%` : "-";
 }
 
 function eur(n: number): string {
@@ -88,7 +94,10 @@ export default function OpexUpload() {
             <li>Total en el archivo: <span className="tabular text-ink">{eur(resumen.grandParsed)}</span></li>
             <li>Coste operativo cargado: <span className="tabular text-ink">{eur(resumen.operativo)}</span> ({resumen.filasCargadas} filas)</li>
             <li>Excluido comisiones de canal: {eur(resumen.excluidoComisiones)}</li>
-            <li>Excluido capex: {eur(resumen.excluidoCapex)}</li>
+            {resumen.capex !== undefined && resumen.capex > 0 && (
+              <li>Inversión reclasificada y amortizada: {eur(resumen.capex)}</li>
+            )}
+            <li>Excluido capex (adquisición): {eur(resumen.excluidoCapex)}</li>
             <li>Excluido no operativo: {eur(resumen.excluidoNoOperativa)}</li>
             <li>Estimaciones regeneradas: {resumen.filasEstimadas} filas</li>
             <li>Meses detectados: {resumen.mesesDetectados[0]} a {resumen.mesesDetectados[resumen.mesesDetectados.length - 1]}</li>
@@ -104,6 +113,44 @@ export default function OpexUpload() {
                   <li key={c}>{c}</li>
                 ))}
               </ul>
+            </div>
+          )}
+          {resumen.margenes && resumen.margenes.length > 0 && (
+            <div className="mt-3">
+              <p className="font-medium text-ink">Margen NOI por unidad, meses del archivo</p>
+              <div className="scroll-x mt-1">
+                <table className="data-table min-w-[420px]">
+                  <thead>
+                    <tr>
+                      <th className="px-2 py-1.5 text-left">Unidad</th>
+                      <th className="px-2 py-1.5 text-right">Antes</th>
+                      <th className="px-2 py-1.5 text-right">Ahora</th>
+                      <th className="px-2 py-1.5 text-right">NOI ahora</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {resumen.margenes.map((m) => {
+                      const dif = m.brutos > 0 ? ((m.noiDespues - m.noiAntes) / m.brutos) * 100 : 0;
+                      return (
+                        <tr key={m.unidad}>
+                          <td className="px-2 py-1.5 text-left">{m.unidad}</td>
+                          <td className="tabular px-2 py-1.5 text-right text-muted">{pct(m.noiAntes, m.brutos)}</td>
+                          <td className="tabular px-2 py-1.5 text-right">
+                            {pct(m.noiDespues, m.brutos)}
+                            {Math.abs(dif) >= 0.05 && (
+                              <span className={`ml-1 text-xs ${dif > 0 ? "text-ok" : "text-bad"}`}>
+                                ({dif > 0 ? "+" : ""}
+                                {dif.toFixed(1).replace(".", ",")} pts)
+                              </span>
+                            )}
+                          </td>
+                          <td className="tabular px-2 py-1.5 text-right">{eur(m.noiDespues)}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
           {resumen.categoriasNoMapeadas.length > 0 && (

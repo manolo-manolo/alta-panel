@@ -19,6 +19,9 @@ export const CATEGORIAS = [
   "gestion",
   "marketing",
   "otros",
+  // Amortizacion del mobiliario y la puesta a punto (capex repartido en
+  // 36 meses en unidades no propias y 60 en propias, lib/opex.ts).
+  "amortizacion",
 ] as const;
 export type Categoria = (typeof CATEGORIAS)[number];
 
@@ -36,6 +39,7 @@ export const CATEGORIAS_FIJAS: Categoria[] = [
   "seguros",
   "ibi_tasas",
   "gestion",
+  "amortizacion",
 ];
 
 export const TIPOS_UNIDAD = ["propiedad", "master_lease"] as const;
@@ -110,6 +114,7 @@ export const CATEGORIA_LABEL: Record<Categoria, string> = {
   gestion: "Gestión",
   marketing: "Marketing",
   otros: "Otros",
+  amortizacion: "Amortización mobiliario",
 };
 
 export const COOKIE_SESION = "alta_panel_sesion";
