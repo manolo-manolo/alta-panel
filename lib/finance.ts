@@ -307,7 +307,7 @@ export interface CashExtras {
   overhead: number;
   intereses: number;
   principal: number;
-  caja: number; // NOI - overhead - intereses - principal
+  caja: number; // NOI + amortizacion - capex - overhead - intereses - principal
   saldoDeuda: number; // saldo vivo al cierre del mes (alcance)
 }
 
@@ -376,7 +376,9 @@ export function seriePnLCash(
       overhead,
       intereses,
       principal,
-      caja: m.noi - overhead - intereses - principal,
+      // La amortizacion del mobiliario resta en el NOI pero no es salida de
+      // caja; el capex si lo es, en el mes en que se paga.
+      caja: m.noi + (m.amortizacion ?? 0) - (m.capex ?? 0) - overhead - intereses - principal,
       saldoDeuda,
     };
   });

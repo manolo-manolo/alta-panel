@@ -16,6 +16,8 @@ import {
   sumarMeses,
 } from "@/lib/time";
 import { fechaCobertura, mesCobertura, sqlInventario } from "@/lib/inventario";
+import { capexPorUnidadMes } from "@/lib/capex";
+import { contratoDe } from "@/lib/unit-contracts";
 
 const VARIABLES = CATEGORIAS_VARIABLES as unknown as string[];
 const FIJAS = CATEGORIAS_FIJAS as unknown as string[];
@@ -53,6 +55,8 @@ export interface UnidadMes {
   costesVariables: number;
   costesFijos: number;
   noi: number;
+  amortizacion: number; // incluida en costesFijos
+  capex: number; // pagado este mes, fuera del NOI
   ocupacion: number | null;
   adr: number | null;
   revpar: number | null;
@@ -75,7 +79,8 @@ interface AvailAgg {
 interface CostAgg {
   variables: number;
   fijas: number;
-  filas: number;
+  amortizacion: number; // incluida en fijas
+  filas: number; // sin contar amortizacion (es un calendario, no un coste cargado)
   estimadas: number;
 }
 
@@ -115,7 +120,7 @@ export async function getUnidades(): Promise<UnidadInfo[]> {
     nickname: r.nickname ?? "(sin nickname)",
     displayName: r.display_name ?? r.nickname ?? "(sin nombre)",
     activo: r.active,
-    tipo: (r.tipo as TipoUnidad | null) ?? null,
+    tipo: (r.tipo as TipoUnidad | null) ?? contratoDe(r.nickname, r.display_name)?.tipo ?? null,
     costeAdquisicion: r.coste,
     rentaMensual: r.renta,
     fechaInicio: r.fecha_inicio,
@@ -235,13 +240,15 @@ async function costesPorUnidadMes(meses: string[]): Promise<Map<string, CostAgg>
     mes: string;
     variables: number;
     fijas: number;
+    amortizacion: number;
     filas: string;
     estimadas: string;
   }>(
     `SELECT unidad, mes,
             COALESCE(SUM(importe_eur) FILTER (WHERE categoria = ANY($2)),0) AS variables,
             COALESCE(SUM(importe_eur) FILTER (WHERE categoria = ANY($3)),0) AS fijas,
-            COUNT(*) AS filas,
+            COALESCE(SUM(importe_eur) FILTER (WHERE categoria = 'amortizacion'),0) AS amortizacion,
+            COUNT(*) FILTER (WHERE categoria <> 'amortizacion') AS filas,
             COUNT(*) FILTER (WHERE estimado) AS estimadas
      FROM cost_rows
      WHERE mes = ANY($1)
@@ -253,6 +260,7 @@ async function costesPorUnidadMes(meses: string[]): Promise<Map<string, CostAgg>
     m.set(`${r.unidad}|${r.mes}`, {
       variables: r.variables,
       fijas: r.fijas,
+      amortizacion: r.amortizacion,
       filas: Number(r.filas),
       estimadas: Number(r.estimadas),
     });
@@ -266,6 +274,7 @@ function construirUnidadMes(
   night: NightAgg | undefined,
   avail: AvailAgg | undefined,
   cost: CostAgg | undefined,
+  capex: number,
 ): UnidadMes {
   const alojamiento = night?.alojamiento ?? 0;
   const limpieza = night?.limpieza ?? 0;
@@ -295,6 +304,8 @@ function construirUnidadMes(
     costesVariables,
     costesFijos,
     noi,
+    amortizacion: cost?.amortizacion ?? 0,
+    capex,
     ocupacion: disponibles > 0 ? vendidas / disponibles : null,
     adr: vendidas > 0 ? alojamiento / vendidas : null,
     revpar: disponibles > 0 ? alojamiento / disponibles : null,
@@ -310,10 +321,11 @@ export async function unidadMesMap(
   unidades: UnidadInfo[],
   meses: string[],
 ): Promise<Map<string, UnidadMes>> {
-  const [nights, avail, costes] = await Promise.all([
+  const [nights, avail, costes, capex] = await Promise.all([
     nightsPorUnidadMes(meses),
     availPorUnidadMes(meses),
     costesPorUnidadMes(meses),
+    capexPorUnidadMes(meses),
   ]);
   const out = new Map<string, UnidadMes>();
   for (const u of unidades) {
@@ -327,6 +339,7 @@ export async function unidadMesMap(
           nights.get(key),
           avail.get(key),
           costes.get(`${u.nickname}|${mes}`),
+          capex.get(`${u.nickname}|${mes}`) ?? 0,
         ),
       );
     }
@@ -344,6 +357,8 @@ export interface Rollup {
   costesVariables: number;
   costesFijos: number;
   noi: number;
+  amortizacion: number; // parte de los costes fijos que es amortizacion (no sale caja)
+  capex: number; // inversion pagada (no entra en el NOI)
   vendidas: number;
   disponibles: number;
   bloqueadas: number;
@@ -352,7 +367,7 @@ export interface Rollup {
 export function sumar(items: UnidadMes[]): Rollup {
   const r: Rollup = {
     alojamiento: 0, limpieza: 0, brutos: 0, comisiones: 0, netos: 0,
-    costesVariables: 0, costesFijos: 0, noi: 0,
+    costesVariables: 0, costesFijos: 0, noi: 0, amortizacion: 0, capex: 0,
     vendidas: 0, disponibles: 0, bloqueadas: 0,
   };
   for (const it of items) {
@@ -364,6 +379,8 @@ export function sumar(items: UnidadMes[]): Rollup {
     r.costesVariables += it.costesVariables;
     r.costesFijos += it.costesFijos;
     r.noi += it.noi;
+    r.amortizacion += it.amortizacion;
+    r.capex += it.capex;
     r.vendidas += it.vendidas;
     r.disponibles += it.disponibles;
     r.bloqueadas += it.bloqueadas;

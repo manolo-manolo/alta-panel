@@ -4,6 +4,9 @@ import { query, withTransaction } from "@/lib/db";
 import { parseCsv } from "@/lib/sheets";
 import { mapCategoria, normalizarNombre } from "@/lib/expense-map";
 import { fechaExcel, leerXlsx, type Hoja } from "@/lib/xlsx";
+import { contratoDe } from "@/lib/unit-contracts";
+import { CATEGORIAS_FIJAS, CATEGORIAS_VARIABLES } from "@/lib/config";
+import { asegurarTablaCapex } from "@/lib/capex";
 
 // Origenes que contienen costes REALES (no estimados).
 const REAL_ORIGENES = ["opex-excel", "opex-v2", "holded"];
@@ -37,10 +40,19 @@ const MES_ACTUAL_FALLBACK = "2026-07";
 
 interface Fila { unidad: string; mes: string; categoria: string; concepto: string; importe: number; }
 
+export interface MargenUnidad {
+  unidad: string;
+  brutos: number; // ingresos brutos de los meses cargados
+  noiAntes: number;
+  noiDespues: number;
+}
+
 export interface ResumenOpex {
   ok: boolean;
   formato: "pivot" | "mensual" | "holded";
   correcciones?: string[];
+  capex?: number; // reclasificado como inversion y amortizado
+  margenes?: MargenUnidad[]; // por unidad, meses del archivo, antes y despues de cargar
   grandParsed: number;
   operativo: number;
   excluidoComisiones: number;
@@ -333,15 +345,39 @@ function etiquetaMes(mes: string): string {
   return `${n[Number(mes.slice(5, 7)) - 1]} ${mes.slice(0, 4)}`;
 }
 
+export interface ItemCapex {
+  unidad: string;
+  mes: string;
+  concepto: string;
+  importe: number;
+  meses: number; // meses de amortizacion
+  motivo: string;
+}
+
+/** Contexto por unidad (nickname) para clasificar capex. */
+export interface ContextoUnidad {
+  primeraNoche: string | null; // primera noche vendida: inicio de operacion
+  propia: boolean; // en propiedad: 60 meses; resto 36
+}
+
+// Conceptos de puesta a punto: capex si son del arranque de la unidad.
+const SETUP = /reposicion|reparacion|amenities|otros|mobiliario|muebles/;
+// Capex por concepto que se amortiza (antes se excluia sin mas).
+const OBRA = /montaje|reforma|puesta a punto|retirada muebles/;
+// Una factura de reposicion de este importe o mas es mobiliario, no consumible.
+const UMBRAL_MOBILIARIO = 500;
+
 export function parseHolded(
   hojas: Hoja[],
   resolver: Map<string, string>,
-): ParseResult & { correcciones: string[] } {
+  contexto?: Map<string, ContextoUnidad>,
+): ParseResult & { correcciones: string[]; capex: ItemCapex[] } {
   const h = hojaHolded(hojas);
   if (!h) throw new Error("No se encontró el mayor de Holded (columnas Fecha, Importe, Tags y Concepto)");
   const { hoja, fila, col } = h;
 
   const acc = new Map<string, Fila>();
+  const capexAcc = new Map<string, ItemCapex>();
   const excl = { comision: 0, capex: 0, noOperativa: 0 };
   const unidadesNoReconocidas = new Set<string>();
   const categoriasNoMapeadas = new Set<string>();
@@ -349,6 +385,14 @@ export function parseHolded(
   const retag = new Map<string, number>(); // mes -> importe
   const ingresos: string[] = [];
   let grandParsed = 0;
+
+  // Primer mes del archivo (para saber que unidades arrancan dentro de el).
+  let primerMesArchivo = "9999-99";
+  for (let i = fila + 1; i < hoja.filas.length; i++) {
+    const fv = hoja.filas[i]?.[col.fecha];
+    const f = typeof fv === "number" ? fechaExcel(fv) : typeof fv === "string" ? fv.slice(0, 10) : "";
+    if (/^\d{4}-\d{2}/.test(f) && f.slice(0, 7) < primerMesArchivo) primerMesArchivo = f.slice(0, 7);
+  }
 
   for (let i = fila + 1; i < hoja.filas.length; i++) {
     const r = hoja.filas[i] ?? [];
@@ -375,9 +419,33 @@ export function parseHolded(
 
     const m = mapCategoria(concepto);
     if (m.excluir === "comision") { excl.comision += importe; continue; }
-    if (m.excluir === "capex") { excl.capex += importe; continue; }
     const nick = resolverUnidad(c.unidad, resolver);
+    const nc = normalizarNombre(concepto);
+    let motivo: string | null = null;
+    if (m.excluir === "capex") {
+      // Obra y montaje se amortizan; el resto (notaria, registro...) es coste
+      // de adquisicion y queda fuera, como hasta ahora.
+      if (nick && OBRA.test(nc)) motivo = "obra o montaje";
+      else { excl.capex += importe; continue; }
+    }
     if (!nick) { unidadesNoReconocidas.add(tag || "(sin etiqueta)"); excl.noOperativa += importe; continue; }
+    const ctx = contexto?.get(nick);
+    if (!motivo && ctx && importe > 0 && SETUP.test(nc)) {
+      const primerMes = ctx.primeraNoche ? ctx.primeraNoche.slice(0, 7) : null;
+      // Puesta en marcha solo si la unidad arranco dentro del periodo del
+      // archivo (o aun no ha vendido): hasta su primer mes de operacion.
+      const arrancaEnArchivo = primerMes === null || primerMes > primerMesArchivo;
+      if (arrancaEnArchivo && (primerMes === null || mes <= primerMes)) motivo = "puesta en marcha";
+      else if (nc.includes("reposicion") && importe >= UMBRAL_MOBILIARIO) motivo = "mobiliario";
+    }
+    if (motivo) {
+      const meses = ctx?.propia ? 60 : 36;
+      const kc = `${nick}|${mes}|${concepto}|${motivo}`;
+      const prevC = capexAcc.get(kc);
+      if (prevC) prevC.importe += importe;
+      else capexAcc.set(kc, { unidad: nick, mes, concepto, importe, meses, motivo });
+      continue;
+    }
     if (!m.categoria) { categoriasNoMapeadas.add(concepto); continue; }
     const k = `${nick}|${mes}|${m.categoria}|${concepto}`;
     const prev = acc.get(k);
@@ -393,6 +461,19 @@ export function parseHolded(
     );
   }
   for (const t of ingresos) correcciones.push(`Excluido, ya viene de Guesty: ${t}.`);
+  const capex = [...capexAcc.values()];
+  const porUnidad = new Map<string, { total: number; motivos: Set<string>; meses: number }>();
+  for (const c of capex) {
+    const e = porUnidad.get(c.unidad) ?? { total: 0, motivos: new Set<string>(), meses: c.meses };
+    e.total += c.importe;
+    e.motivos.add(c.motivo);
+    porUnidad.set(c.unidad, e);
+  }
+  for (const [u, e] of porUnidad) {
+    correcciones.push(
+      `Inversión, no gasto: ${u} ${Math.round(e.total)} € (${[...e.motivos].join(", ")}), amortizada en ${e.meses} meses.`,
+    );
+  }
 
   return {
     filas: [...acc.values()].filter((f) => Math.abs(f.importe) >= 0.005),
@@ -403,6 +484,7 @@ export function parseHolded(
     grandParsed,
     meses: [...meses].sort(),
     correcciones,
+    capex,
   };
 }
 
@@ -427,24 +509,111 @@ async function resolverDesdeBD(): Promise<Map<string, string>> {
  * formato mensual), asi nada se cuenta dos veces; los demas meses se conservan.
  */
 export async function importarHolded(buf: Buffer, mesActual = MES_ACTUAL_FALLBACK): Promise<ResumenOpex> {
-  const p = parseHolded(leerXlsx(buf), await resolverDesdeBD());
+  const info = await query<{
+    nickname: string | null;
+    display_name: string | null;
+    tipo: string | null;
+    primera: string | null;
+  }>(
+    `SELECT l.nickname, s.display_name, COALESCE(s.tipo, um.tipo) AS tipo,
+            (SELECT MIN(night)::text FROM reservation_nights n WHERE n.listing_id = l.id) AS primera
+     FROM listings l
+     LEFT JOIN unit_settings s ON s.listing_id = l.id
+     LEFT JOIN units_meta um ON um.unidad = l.nickname`,
+  );
+  const contexto = new Map<string, ContextoUnidad>();
+  const nombres = new Map<string, string>();
+  for (const l of info) {
+    if (!l.nickname) continue;
+    const tipo = l.tipo ?? contratoDe(l.nickname, l.display_name)?.tipo ?? null;
+    contexto.set(l.nickname, { primeraNoche: l.primera, propia: tipo === "propiedad" });
+    nombres.set(l.nickname, l.display_name ?? l.nickname);
+  }
+
+  const p = parseHolded(leerXlsx(buf), await resolverDesdeBD(), contexto);
+  await asegurarTablaCapex();
+
+  // Amortizacion lineal desde el mes de pago.
+  const amort: { mes: string; unidad: string; categoria: string; concepto: string; importe: number; estimado: boolean; origen: string }[] = [];
+  for (const c of p.capex) {
+    for (let i = 0; i < c.meses; i++) {
+      amort.push({
+        mes: sumarMeses(c.mes, i),
+        unidad: c.unidad,
+        categoria: "amortizacion",
+        concepto: `Amortización ${c.concepto.toLowerCase()} (${etiquetaMes(c.mes)}, ${c.meses} meses)`,
+        importe: c.importe / c.meses,
+        estimado: false,
+        origen: "holded-amort",
+      });
+    }
+  }
+
+  // NOI por unidad en los meses del archivo, para comparar antes y despues.
+  const noiPorUnidad = async (client: PoolClient) => {
+    const r = await client.query<{ unidad: string; brutos: number; netos: number; costes: number }>(
+      `WITH ing AS (
+         SELECT l.nickname AS unidad,
+                SUM(n.accommodation_eur + n.cleaning_eur)::float AS brutos,
+                SUM(n.accommodation_eur + n.cleaning_eur - n.commission_eur)::float AS netos
+         FROM reservation_nights n JOIN listings l ON l.id = n.listing_id
+         WHERE n.mes = ANY($1) GROUP BY l.nickname
+       ), cos AS (
+         SELECT unidad, SUM(importe_eur)::float AS costes
+         FROM cost_rows WHERE mes = ANY($1) AND categoria = ANY($2) GROUP BY unidad
+       )
+       SELECT COALESCE(ing.unidad, cos.unidad) AS unidad, COALESCE(brutos,0) AS brutos,
+              COALESCE(netos,0) AS netos, COALESCE(costes,0) AS costes
+       FROM ing FULL JOIN cos ON cos.unidad = ing.unidad`,
+      [p.meses, [...CATEGORIAS_VARIABLES, ...CATEGORIAS_FIJAS]],
+    );
+    return new Map(r.rows.map((x) => [x.unidad, { brutos: x.brutos, noi: x.netos - x.costes }]));
+  };
+
   let filasEstimadas = 0;
   let ibarra2Filas = 0;
+  let antes = new Map<string, { brutos: number; noi: number }>();
+  let despues = new Map<string, { brutos: number; noi: number }>();
   await withTransaction(async (client) => {
+    antes = await noiPorUnidad(client);
     await client.query(
       `DELETE FROM cost_rows
-       WHERE origen IN ('holded', 'estimado', 'ibarra2')
+       WHERE origen IN ('holded', 'holded-amort', 'estimado', 'ibarra2')
           OR (origen IN ('opex-excel', 'opex-v2') AND mes = ANY($1))`,
       [p.meses],
     );
+    await client.query("DELETE FROM capex_rows WHERE origen = 'holded'");
     await insertar(client, p.filas.map((r) => ({ ...r, estimado: false, origen: "holded" })));
+    for (const c of p.capex) {
+      await client.query(
+        `INSERT INTO capex_rows (unidad, mes, concepto, importe_eur, meses_amortizacion, motivo, origen)
+         VALUES ($1,$2,$3,$4,$5,$6,'holded')`,
+        [c.unidad, c.mes, c.concepto, Math.round(c.importe * 100) / 100, c.meses, c.motivo],
+      );
+    }
+    await insertar(client, amort);
     filasEstimadas = await estimar(client, mesActual);
     ibarra2Filas = await ibarra2(client);
+    despues = await noiPorUnidad(client);
   });
+
+  const margenes: MargenUnidad[] = [...new Set([...antes.keys(), ...despues.keys()])]
+    .filter((u) => nombres.has(u))
+    .map((u) => ({
+      unidad: nombres.get(u)!,
+      brutos: Math.round(despues.get(u)?.brutos ?? antes.get(u)?.brutos ?? 0),
+      noiAntes: Math.round(antes.get(u)?.noi ?? 0),
+      noiDespues: Math.round(despues.get(u)?.noi ?? 0),
+    }))
+    .filter((m) => m.brutos > 0)
+    .sort((a, b) => a.unidad.localeCompare(b.unidad, "es"));
+
   return {
     ok: true,
     formato: "holded",
     correcciones: p.correcciones,
+    capex: Math.round(p.capex.reduce((a, c) => a + c.importe, 0)),
+    margenes,
     grandParsed: Math.round(p.grandParsed),
     operativo: Math.round(p.filas.reduce((a, r) => a + r.importe, 0)),
     excluidoComisiones: Math.round(p.excl.comision),
@@ -560,81 +729,96 @@ async function estimar(client: PoolClient, mesActual: string): Promise<number> {
 }
 
 /**
- * Ibarra 2 es un contrato de revenue share, no una renta fija:
+ * Unidades en revenue share (lib/unit-contracts.ts: Ibarra 2, Coris): no hay
+ * renta fija, AltaHomes cobra la reserva y paga al propietario un porcentaje
  *   base = ingreso de alojamiento (sin limpieza) - comision OTA atribuible
- *   pago al propietario = 75% de la base (AltaHomes retiene el 25%).
- * Ese pago se registra cada mes como coste de "alquiler" (variable), calculado
- * sobre el ingreso real de la unidad. La limpieza (ingreso y coste) y el resto
- * de opex quedan integros en nuestro P&L.
- * Para meses antiguos sin costes propios se replica ademas el perfil operativo
- * de Ibarra (sin alquiler) como estimacion.
+ *   pago al propietario = reparto x base (p. ej. 75%; AltaHomes retiene 25%).
+ * Ese pago se registra cada mes como coste de "alquiler", calculado sobre el
+ * ingreso real de la unidad. La limpieza (ingreso y coste) y el resto de opex
+ * quedan integros en nuestro P&L. Origen "ibarra2" por compatibilidad.
+ * Solo Ibarra 2: para meses antiguos sin costes propios se replica el perfil
+ * operativo de Ibarra (sin alquiler) como estimacion.
  */
-const IBARRA2_OWNER_SHARE = 0.75;
-
 async function ibarra2(client: PoolClient): Promise<number> {
-  const idr = await client.query<{ id: string }>("SELECT id FROM listings WHERE nickname = 'Ibarra 2'");
-  if (!idr.rows[0]) return 0;
-  const id = idr.rows[0].id;
-
-  // Ingresos reales por mes desde las noches sincronizadas de Guesty.
-  const revR = await client.query<{ mes: string; alo: number; limp: number; com: number }>(
-    `SELECT mes,
-            COALESCE(SUM(accommodation_eur),0)::float AS alo,
-            COALESCE(SUM(cleaning_eur),0)::float AS limp,
-            COALESCE(SUM(commission_eur),0)::float AS com
-     FROM reservation_nights WHERE listing_id = $1 GROUP BY mes`,
-    [id],
+  const lr = await client.query<{ id: string; nickname: string | null; display_name: string | null }>(
+    `SELECT l.id, l.nickname, s.display_name
+     FROM listings l LEFT JOIN unit_settings s ON s.listing_id = l.id`,
   );
-
-  const realesR = await client.query<{ mes: string }>(
-    `SELECT DISTINCT mes FROM cost_rows WHERE unidad = 'Ibarra 2' AND origen = ANY($1)`,
-    [REAL_ORIGENES],
-  );
-  const mesesReales = new Set(realesR.rows.map((r) => r.mes));
-  const primeraReal = [...mesesReales].sort()[0] ?? null;
-
   let filas = 0;
   const nuevas: { mes: string; unidad: string; categoria: string; concepto: string; importe: number; estimado: boolean; origen: string }[] = [];
 
-  for (const { mes, alo, limp, com } of revR.rows) {
-    // Comision atribuible al alojamiento (la parte de la limpieza se excluye).
-    const comAlo = alo + limp > 0 ? (com * alo) / (alo + limp) : com;
-    const base = alo - comAlo;
-    const payout = IBARRA2_OWNER_SHARE * base;
-    if (Math.abs(payout) >= 0.5) {
-      // Contractual y deterministico sobre ingresos reales: no es estimacion.
-      nuevas.push({
-        mes, unidad: "Ibarra 2", categoria: "alquiler",
-        concepto: "Pago propietario (75% de alojamiento neto de comisión)",
-        importe: payout, estimado: false, origen: "ibarra2",
-      });
-      filas++;
-    }
+  for (const l of lr.rows) {
+    const contrato = contratoDe(l.nickname, l.display_name);
+    if (!contrato?.repartoPropietario || !l.nickname) continue;
+    const reparto = contrato.repartoPropietario;
+    const unidad = l.nickname;
+    const esIbarra2 = unidad === "Ibarra 2";
 
-    // Meses antiguos sin costes propios: replicar el opex de Ibarra (sin
-    // alquiler) como aproximacion del coste operativo.
-    const anteriorAlPrimerReal = primeraReal === null || mes < primeraReal;
-    if (!mesesReales.has(mes) && anteriorAlPrimerReal) {
-      const src = await client.query<{ categoria: string; concepto: string | null; importe_eur: number }>(
-        `SELECT categoria, concepto, importe_eur FROM cost_rows
-         WHERE unidad = 'Ibarra' AND mes = $1 AND categoria <> 'alquiler' AND origen = ANY($2)`,
-        [mes, [...REAL_ORIGENES, "estimado"]],
-      );
-      for (const r of src.rows) {
-        nuevas.push({ mes, unidad: "Ibarra 2", categoria: r.categoria, concepto: r.concepto ?? r.categoria, importe: r.importe_eur, estimado: true, origen: "ibarra2" });
+    // Ingresos reales por mes desde las noches sincronizadas de Guesty.
+    const revR = await client.query<{ mes: string; alo: number; limp: number; com: number }>(
+      `SELECT mes,
+              COALESCE(SUM(accommodation_eur),0)::float AS alo,
+              COALESCE(SUM(cleaning_eur),0)::float AS limp,
+              COALESCE(SUM(commission_eur),0)::float AS com
+       FROM reservation_nights WHERE listing_id = $1 GROUP BY mes`,
+      [l.id],
+    );
+    const realesR = await client.query<{ mes: string }>(
+      `SELECT DISTINCT mes FROM cost_rows WHERE unidad = $1 AND origen = ANY($2)`,
+      [unidad, REAL_ORIGENES],
+    );
+    const mesesReales = new Set(realesR.rows.map((r) => r.mes));
+    const primeraReal = [...mesesReales].sort()[0] ?? null;
+
+    for (const { mes, alo, limp, com } of revR.rows) {
+      // Comision atribuible al alojamiento (la parte de la limpieza se excluye).
+      const comAlo = alo + limp > 0 ? (com * alo) / (alo + limp) : com;
+      const payout = reparto * (alo - comAlo);
+      if (Math.abs(payout) >= 0.5) {
+        // Contractual y deterministico sobre ingresos reales: no es estimacion.
+        nuevas.push({
+          mes, unidad, categoria: "alquiler",
+          concepto: `Pago propietario (${Math.round(reparto * 100)}% de alojamiento neto de comisión)`,
+          importe: payout, estimado: false, origen: "ibarra2",
+        });
         filas++;
       }
+      if (!esIbarra2) continue;
+      // Meses antiguos sin costes propios: replicar el opex de Ibarra (sin
+      // alquiler) como aproximacion del coste operativo.
+      const anteriorAlPrimerReal = primeraReal === null || mes < primeraReal;
+      if (!mesesReales.has(mes) && anteriorAlPrimerReal) {
+        const src = await client.query<{ categoria: string; concepto: string | null; importe_eur: number }>(
+          `SELECT categoria, concepto, importe_eur FROM cost_rows
+           WHERE unidad = 'Ibarra' AND mes = $1 AND categoria NOT IN ('alquiler', 'amortizacion') AND origen = ANY($2)`,
+          [mes, [...REAL_ORIGENES, "estimado"]],
+        );
+        for (const r of src.rows) {
+          nuevas.push({ mes, unidad, categoria: r.categoria, concepto: r.concepto ?? r.categoria, importe: r.importe_eur, estimado: true, origen: "ibarra2" });
+          filas++;
+        }
+      }
+    }
+
+    // Revenue share: sin renta fija mensual. Ibarra 2 se fija siempre; el
+    // resto solo si Ajustes no tiene ya un tipo.
+    if (esIbarra2) {
+      await client.query(
+        `INSERT INTO unit_settings (listing_id, display_name, tipo, renta_mensual_eur, updated_at)
+         VALUES ($1, 'Ibarra 2', 'master_lease', NULL, now())
+         ON CONFLICT (listing_id) DO UPDATE SET tipo='master_lease', renta_mensual_eur=NULL, updated_at=now()`,
+        [l.id],
+      );
+    } else {
+      await client.query(
+        `INSERT INTO unit_settings (listing_id, tipo, updated_at) VALUES ($1, 'master_lease', now())
+         ON CONFLICT (listing_id) DO UPDATE SET tipo = COALESCE(unit_settings.tipo, 'master_lease')`,
+        [l.id],
+      );
     }
   }
 
   await insertar(client, nuevas);
-  // Revenue share: sin renta fija mensual.
-  await client.query(
-    `INSERT INTO unit_settings (listing_id, display_name, tipo, renta_mensual_eur, updated_at)
-     VALUES ($1, 'Ibarra 2', 'master_lease', NULL, now())
-     ON CONFLICT (listing_id) DO UPDATE SET tipo='master_lease', renta_mensual_eur=NULL, updated_at=now()`,
-    [id],
-  );
   return filas;
 }
 

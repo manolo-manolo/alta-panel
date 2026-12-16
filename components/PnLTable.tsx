@@ -22,6 +22,8 @@ export default function PnLTable({ serie }: { serie: PnLFila[] }) {
       acc.costesVariables += m.costesVariables;
       acc.costesFijos += m.costesFijos;
       acc.noi += m.noi;
+      acc.amortizacion += m.amortizacion ?? 0;
+      acc.capex += m.capex ?? 0;
       acc.overhead += m.overhead ?? 0;
       acc.intereses += m.intereses ?? 0;
       acc.principal += m.principal ?? 0;
@@ -30,7 +32,7 @@ export default function PnLTable({ serie }: { serie: PnLFila[] }) {
     },
     {
       alojamiento: 0, limpieza: 0, brutos: 0, comisiones: 0, netos: 0,
-      costesVariables: 0, costesFijos: 0, noi: 0,
+      costesVariables: 0, costesFijos: 0, noi: 0, amortizacion: 0, capex: 0,
       overhead: 0, intereses: 0, principal: 0, caja: 0,
     },
   );
@@ -52,6 +54,12 @@ export default function PnLTable({ serie }: { serie: PnLFila[] }) {
     { label: "NOI", get: (m) => m.noi, totalVal: total.noi, tipo: "resultado" },
     ...(esCash
       ? ([
+          ...(total.amortizacion !== 0
+            ? [{ label: "Amortización mobiliario (no es salida de caja)", get: (m: PnLFila) => m.amortizacion ?? 0, totalVal: total.amortizacion, tipo: "linea" as const }]
+            : []),
+          ...(total.capex !== 0
+            ? [{ label: "Inversión en mobiliario y puesta a punto", get: (m: PnLFila) => -(m.capex ?? 0), totalVal: -total.capex, tipo: "linea" as const }]
+            : []),
           { label: "Overhead corporativo", get: (m: PnLFila) => -(m.overhead ?? 0), totalVal: -total.overhead, tipo: "linea" },
           { label: "Intereses de la deuda", get: (m: PnLFila) => -(m.intereses ?? 0), totalVal: -total.intereses, tipo: "linea" },
           { label: "Amortización de principal", get: (m: PnLFila) => -(m.principal ?? 0), totalVal: -total.principal, tipo: "linea" },
